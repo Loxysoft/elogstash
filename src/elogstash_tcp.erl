@@ -21,10 +21,22 @@
     terminate/2
 ]).
 
+-ifdef(TEST).
+-export([jitter/1, next_backoff/1]).
+-endif.
+
+-define(CONNECT_OPTS, [binary, {packet, 0}, {active, once}]).
+-define(CONNECT_TIMEOUT, 5000).
+-define(MIN_BACKOFF, 1000).
+-define(MAX_BACKOFF, 60000).
+
 -record(state, {
-    socket :: gen_tcp:socket(),
+    socket :: gen_tcp:socket() | undefined,
     host :: inet:socket_address(),
-    port :: inet:port_number()
+    port :: inet:port_number(),
+    backoff = ?MIN_BACKOFF :: pos_integer(),
+    dropped = 0 :: non_neg_integer(),
+    down = false :: boolean()
 }).
 
 
@@ -62,11 +74,20 @@ handle_call(_Request, _From, State) ->
     {noreply, NewState :: term(), timeout() | hibernate} |
     {stop, Reason :: term(), NewState :: term()}.
 %% @doc handle asynchronous information sent via gen_server:cast/2 function.
+handle_cast(Request, #state{socket = undefined, dropped = Dropped} = State)
+        when is_list(Request) orelse is_map(Request) ->
+    {noreply, State#state{dropped = Dropped + 1}};
+
 handle_cast(Request, #state{socket = Socket} = State) when is_list(Request)
                                                     orelse is_map(Request) ->
     JSON = elogstash_json:prepare(Request),
-    ok = gen_tcp:send(Socket, JSON),
-    {noreply, State}.
+    case gen_tcp:send(Socket, JSON) of
+        ok ->
+            {noreply, State};
+        {error, Reason} ->
+            Lost = connection_lost(Reason, State),
+            {noreply, Lost#state{dropped = Lost#state.dropped + 1}}
+    end.
 
 
 -spec handle_info(Info :: timeout() | term(), State :: term()) ->
@@ -75,12 +96,16 @@ handle_cast(Request, #state{socket = Socket} = State) when is_list(Request)
     {stop, Reason :: term(), NewState :: term()}.
 handle_info(connect, State = #state{socket = undefined,
                                     host = Host, port = Port}) ->
-    Opts = [binary, {packet, 0}, {active, once}],
-    case gen_tcp:connect(Host, Port, Opts) of
+    case gen_tcp:connect(Host, Port, ?CONNECT_OPTS, ?CONNECT_TIMEOUT) of
         {ok, Socket} ->
-            {noreply, State#state{socket = Socket}};
+            {noreply, connected(State#state{socket = Socket})};
+        {error, _Reason} when State#state.down ->
+            {noreply, schedule_connect(State)};
         {error, Reason} ->
-            {stop, {connect_error, Reason}, State}
+            error_logger:warning_msg("~w: Cannot connect to ~p:~w due to ~w, "
+                                     "retrying.",
+                                     [?MODULE, Host, Port, Reason]),
+            {noreply, schedule_connect(State#state{down = true})}
     end;
 
 %% @doc handle raw messages arrived to the process using erlang:send/2 or '!'.
@@ -88,18 +113,21 @@ handle_info({tcp, Socket, _Data}, #state{socket = Socket} = State) ->
     %% we shouldn't receive anything via Socket
     {stop, normal, State};
 
-handle_info({tcp_error, _Port, Reason = etimedout}, State) ->
-    error_logger:warning_msg("~w: Connection failed due to ~w.",
-                             [?MODULE, Reason]),
-    {stop, normal, State};
-
-handle_info({tcp_error, _Port, Reason}, State) ->
-    error_logger:error_msg("~w: Connection failed due to ~w.",
-                           [?MODULE, Reason]),
-    {stop, normal, State};
+handle_info({tcp_error, Socket, Reason}, #state{socket = Socket} = State) ->
+    {noreply, connection_lost(Reason, State)};
 
 handle_info({tcp_closed, Socket}, #state{socket = Socket} = State) ->
-    {stop, normal, State#state{socket = undefined}}.
+    {noreply, connection_lost(closed, State)};
+
+%% Leftovers from a socket that was already closed.
+handle_info({tcp, _OldSocket, _Data}, State) ->
+    {noreply, State};
+
+handle_info({tcp_error, _OldSocket, _Reason}, State) ->
+    {noreply, State};
+
+handle_info({tcp_closed, _OldSocket}, State) ->
+    {noreply, State}.
 
 
 -spec terminate(Reason :: (normal | shutdown | {shutdown, term()} |
@@ -120,3 +148,40 @@ terminate(_Reason, #state{socket = Socket}) ->
 %% @doc called when a hot update is performed.
 code_change(_OldVsn, State, _Extra) ->
     {ok, State}.
+
+
+-spec connected(#state{}) -> #state{}.
+connected(#state{down = false} = State) ->
+    State;
+connected(#state{host = Host, port = Port, dropped = Dropped} = State) ->
+    error_logger:info_msg("~w: Reconnected to ~p:~w, dropped ~w messages "
+                          "while disconnected.",
+                          [?MODULE, Host, Port, Dropped]),
+    State#state{backoff = ?MIN_BACKOFF, dropped = 0, down = false}.
+
+
+-spec connection_lost(Reason :: term(), #state{}) -> #state{}.
+connection_lost(Reason, #state{socket = Socket, host = Host,
+                               port = Port} = State) ->
+    ok = gen_tcp:close(Socket),
+    error_logger:warning_msg("~w: Connection to ~p:~w lost due to ~w, "
+                             "reconnecting.", [?MODULE, Host, Port, Reason]),
+    schedule_connect(State#state{socket = undefined, down = true}).
+
+
+-spec schedule_connect(#state{}) -> #state{}.
+schedule_connect(#state{backoff = Backoff} = State) ->
+    erlang:send_after(jitter(Backoff), self(), connect),
+    State#state{backoff = next_backoff(Backoff)}.
+
+
+-spec jitter(pos_integer()) -> pos_integer().
+%% Spread by up to 20% either way so the pool's workers do not retry in step.
+jitter(Delay) ->
+    Spread = Delay div 5,
+    Delay - Spread + rand:uniform(2 * Spread + 1) - 1.
+
+
+-spec next_backoff(pos_integer()) -> pos_integer().
+next_backoff(Backoff) ->
+    min(2 * Backoff, ?MAX_BACKOFF).
