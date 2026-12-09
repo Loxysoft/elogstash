@@ -20,11 +20,20 @@ start() ->
 
 
 -spec send(Info :: [proplists:property()]) -> ok.
-%% @doc send information to logstash using a poolboy transaction.
+%% @doc send information to logstash through a free pool worker; drops it
+%%      without waiting when every worker is busy.
+%% @end
 send(Info) ->
-    poolboy:transaction(elogstash_pool, fun(PID) ->
-        ok = elogstash:send(PID, Info)
-    end).
+    case poolboy:checkout(elogstash_pool, false) of
+        full ->
+            ok;
+        PID ->
+            try
+                ok = elogstash:send(PID, Info)
+            after
+                ok = poolboy:checkin(elogstash_pool, PID)
+            end
+    end.
 
 
 -spec send(pid(), Info :: [proplists:property()] | map()) -> ok.
